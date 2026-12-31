@@ -1,0 +1,39 @@
+schema_version = 2
+type = "library"
+id = "cactus"
+name = "Cactus inference"
+version = "1.0.0"
+description = "Resident Cactus model provider with offline Whistle transcription."
+target = "esp32p4"
+targets = ["esp32p4"]
+native_abi = 1
+lifecycle_abi = 1
+minimum_host_api_size = 24
+required_capabilities = ["psram"]
+required_services = [
+  { name = "stt", abi = 1, minimum_struct_size = 28 },
+  { name = "memory", abi = 1, minimum_struct_size = 64 },
+  { name = "time", abi = 1, minimum_struct_size = 16 },
+  { name = "crypto", abi = 1, minimum_struct_size = 104 },
+  { name = "libc", abi = 1, minimum_struct_size = 72 },
+]
+artifact = "cactus.library.elf"
+
+[build]
+entry = "app_main"
+sources = [
+  "library.c", "cactus_port.c", "whistle_model.c",
+  "upstream/engine/src/nd_cact.c",
+  "upstream/engine/src/nd_quant.c",
+  "upstream/engine/src/nd_tokenizer.c",
+  "upstream/engine/src/nd_whistle.c",
+  "upstream/engine/src/nd_ledcmd.c",
+]
+include_dirs = [".", "upstream/engine/include"]
+
+[build.defines]
+SOLAROS_CACTUS_PORT = 1
+SOLAROS_CACTUS_PIE_V2 = 1
+malloc = "cactus_alloc"
+calloc = "cactus_calloc"
+free = "cactus_free"

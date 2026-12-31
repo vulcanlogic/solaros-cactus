@@ -13,14 +13,14 @@ HERE = Path(__file__).resolve().parent
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--firmware-project", type=Path, default=HERE.parents[2] / "solar_os")
-    parser.add_argument("--target", choices=["esp32p4", "esp32s3"], default="esp32p4")
+    parser.add_argument("--target", choices=["esp32p4", "esp32s3", "esp32s31"], default="esp32p4")
     parser.add_argument("--output", type=Path, default=HERE.parent.parent / ".pio/modules/cactus")
     parser.add_argument("--cc", type=Path)
     args = parser.parse_args()
     sys.path.insert(0, str(args.firmware_project.resolve() / "scripts"))
     from build_native_component import load_spec, build
     spec = load_spec(HERE / "module.toml", args.target)
-    if args.target == "esp32p4":
+    if args.target in ("esp32p4", "esp32s31"):
         from build_riscv_module_runtime import runtime_directory
         compiler = args.cc or shutil.which("riscv32-esp-elf-gcc") or (
             Path.home() / ".platformio/packages/toolchain-riscv32-esp/bin/riscv32-esp-elf-gcc")

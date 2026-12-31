@@ -1,6 +1,6 @@
 # SolarOS Cactus provider
 
-An independent resident SolarOS model library for the ESP32-P4 and ESP32-S3. The provider
+An independent resident SolarOS model library for ESP32-P4, ESP32-S3 and ESP32-S31. The provider
 dispatches supported Cactus model families by their validated model format.
 Whistle is the first family and exposes offline speech transcription through
 SolarOS `service.stt`. The firmware manages storage, model handles, capture,
@@ -13,6 +13,7 @@ Place this checkout beside `solar_os`, with the SolarOS toolchain for the target
 ```sh
 python3 packages/cactus/build.py --target esp32p4 --output /tmp/cactus
 python3 packages/cactus/build.py --target esp32s3 --output /tmp/cactus-s3
+python3 packages/cactus/build.py --target esp32s31 --output /tmp/cactus-s31
 ```
 
 This produces `cactus.library.elf` and build metadata for the native library.
@@ -43,7 +44,8 @@ allows smaller-memory targets to use the same model from SD storage. Keep the
 storage mounted while the model is loaded. Available inference memory and clip
 length determine whether transcription can complete.
 The model files are maintained in the [SolarOS model Zoo](https://github.com/nilseuropa/solar_os_zoo)
-as `whistle-d4-p4` and `whistle-full-p4` version `1.0.0` provider bundles.
+as `whistle-d4-p4`, `whistle-d4-s3`, `whistle-d4-s31`, `whistle-full-p4` and
+`whistle-full-s31` version `1.0.0` provider bundles.
 
 After installing the library and copying the model onto the device:
 
@@ -62,7 +64,8 @@ The Apache-2.0 engine sources in `packages/cactus/upstream/engine` are derived
 from [whistle-esp32](https://github.com/andrisgauracs/whistle-esp32/tree/383e0088d7140a89a9111aa985671190a9048aa3).
 The SolarOS port adds resident per-model state, scoped allocations, cooperative
 cancellation, file-backed weight access, and integer dot-product kernels for
-ESP32-S3 PIE and ESP32-P4 PIE v2.
+ESP32-S3 PIE and ESP32-P4/ESP32-S31 PIE v2. The ESP32-S31 scheduler migrates
+tasks using the PIE instructions to its supported CPU core.
 
 The family registration table in `library.c` separates model format matching,
 opening, closing, and task execution. A new family can share the same resident

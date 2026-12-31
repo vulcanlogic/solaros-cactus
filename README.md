@@ -20,7 +20,7 @@ The provider is also a native component under `packages/cactus` for CID builds.
 ## Models
 
 The accepted Whistle export is from [Cactus-Compute/whistle](https://huggingface.co/Cactus-Compute/whistle/tree/88cb00eeb8928ddbcd410b491584f938ba030b07).
-Both the complete model and its four-encoder-layer derivative (generated with
+Both the complete model and its four-decoder-layer derivative (generated with
 the upstream `tools/whistle_strip.py`) are supported.
 
 ```sh
@@ -33,8 +33,9 @@ python3 /path/to/whistle-esp32/tools/whistle_strip.py whistle.cact 4 whistle-d4.
 | `whistle-d4.cact` | 14,515,887 | `e2ccbe2d342a8438ec9a7610809ad095acdbcc359b959202fe18dc4fef66dbb1` |
 
 Both use 16 kHz mono input, with a maximum clip duration of eight seconds in
-this integration. The four-layer model reduces storage and encoder compute.
-The model files are distributed separately.
+this integration. The four-layer model reduces storage and decoder compute.
+The model files are maintained in the [SolarOS model Zoo](https://github.com/nilseuropa/solar_os_zoo)
+as `whistle-d4-p4` and `whistle-full-p4` version `1.0.0` provider bundles.
 
 After installing the library and copying the model onto the device:
 
@@ -43,6 +44,9 @@ model load /sdcard/whistle-d4.cact
 stt transcribe /sdcard/speech.wav --language en
 stt listen --duration 5
 ```
+
+A Zoo-installed release can also be loaded with `model bundle` and its
+`bundle.json` path. The same `stt` commands select the resulting resident model.
 
 ## Engine provenance
 

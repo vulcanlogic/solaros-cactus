@@ -1,6 +1,7 @@
 #include "cactus_port.h"
 #include "solar_os_native_time_abi.h"
 #include "solar_os_native_libc_abi.h"
+#include "solar_os_native_diagnostics_abi.h"
 #include "nd_quant.h"
 #include <setjmp.h>
 #include <string.h>
@@ -17,6 +18,7 @@ static const solar_os_native_memory_api_v1_t *memory;
 static const solar_os_native_time_api_v1_t *clock_api;
 static const solar_os_native_crypto_api_v1_t *crypto;
 static const solar_os_native_libc_api_v1_t *libc_api;
+static const solar_os_native_log_api_v1_t *log_api;
 
 /* SolarOS serializes all model operations. Each operation has an allocation
  * scope so allocation failures and cooperative cancellation can unwind the
@@ -28,7 +30,7 @@ static jmp_buf operation_exit;
 static int operation_error;
 static uint64_t next_yield;
 
-static void abort_operation(int error)
+_Noreturn void cactus_abort_operation(int error)
 {
     operation_error = error;
     longjmp(operation_exit, 1);
@@ -41,12 +43,20 @@ int cactus_port_bind(const solar_os_native_library_host_api_v1_t *host)
     clock_api = host->get_service("time", 1, sizeof(*clock_api));
     crypto = host->get_service("crypto", 1, offsetof(solar_os_native_crypto_api_v1_t, base64_decode));
     libc_api = host->get_service("libc", 1, offsetof(solar_os_native_libc_api_v1_t, parse_unsigned));
+    log_api = host->get_service("log", 1, offsetof(solar_os_native_log_api_v1_t, vwrite));
     return memory && clock_api && crypto && libc_api ? SOLAR_OS_NATIVE_OK : SOLAR_OS_NATIVE_ERROR_NOT_SUPPORTED;
 }
 
 const solar_os_native_memory_api_v1_t *cactus_memory(void) { return memory; }
 const solar_os_native_crypto_api_v1_t *cactus_crypto(void) { return crypto; }
 uint64_t cactus_now_us(void) { return clock_api->now_us(); }
+void cactus_log_source_stats(size_t reads, size_t bytes, uint64_t read_us, uint64_t total_us, int result)
+{
+    if (log_api && log_api->write)
+        log_api->write(SOLAR_OS_NATIVE_LOG_INFO, "cactus", "reads=%u KiB=%u io_ms=%u total_ms=%u rc=%d",
+            (unsigned)reads, (unsigned)(bytes / 1024), (unsigned)read_us / 1000U,
+            (unsigned)total_us / 1000U, result);
+}
 int *__errno(void) { return libc_api->errno_location(); }
 double atof(const char *text) { return libc_api->parse_double(text, NULL); }
 int strcmp(const char *a, const char *b)
@@ -74,7 +84,7 @@ void cactus_checkpoint(void)
 {
     if (!active_scope) return;
     if (active_cancel && active_cancel(active_user))
-        abort_operation(SOLAR_OS_NATIVE_ERROR_TIMEOUT);
+        cactus_abort_operation(SOLAR_OS_NATIVE_ERROR_TIMEOUT);
     uint64_t now = cactus_now_us();
     if (now >= next_yield) {
         next_yield = now + 20000;
@@ -112,16 +122,19 @@ int cactus_operation(cactus_scope_t *scope, solar_os_inference_cancel_fn cancel,
     return operation_error;
 }
 
-static void *allocate(size_t bytes, bool fast)
+static void *allocate(size_t bytes, bool fast, bool required)
 {
     if (!active_scope || bytes > SIZE_MAX - 15 - sizeof(cactus_allocation_t)) {
-        if (active_scope) abort_operation(SOLAR_OS_NATIVE_ERROR_NO_MEMORY);
+        if (active_scope && required) cactus_abort_operation(SOLAR_OS_NATIVE_ERROR_NO_MEMORY);
         return NULL;
     }
     size_t total = bytes + 15 + sizeof(cactus_allocation_t);
     void *base = fast ? memory->alloc_internal(total) : NULL;
     if (!base) base = memory->alloc(total);
-    if (!base) abort_operation(SOLAR_OS_NATIVE_ERROR_NO_MEMORY);
+    if (!base) {
+        if (required) cactus_abort_operation(SOLAR_OS_NATIVE_ERROR_NO_MEMORY);
+        return NULL;
+    }
     uintptr_t aligned = ((uintptr_t)base + sizeof(cactus_allocation_t) + 15) & ~(uintptr_t)15;
     cactus_allocation_t *record = (cactus_allocation_t *)aligned - 1;
     bool external = memory->is_external(base);
@@ -133,12 +146,13 @@ static void *allocate(size_t bytes, bool fast)
     else active_scope->internal_bytes += total;
     return (void *)aligned;
 }
-void *cactus_alloc(size_t bytes) { return allocate(bytes, false); }
-void *cactus_alloc_fast(size_t bytes) { return allocate(bytes, true); }
+void *cactus_alloc(size_t bytes) { return allocate(bytes, false, true); }
+void *cactus_try_alloc(size_t bytes) { return allocate(bytes, false, false); }
+void *cactus_alloc_fast(size_t bytes) { return allocate(bytes, true, true); }
 void *cactus_calloc(size_t count, size_t bytes)
 {
     if (bytes && count > SIZE_MAX / bytes) {
-        if (active_scope) abort_operation(SOLAR_OS_NATIVE_ERROR_NO_MEMORY);
+        if (active_scope) cactus_abort_operation(SOLAR_OS_NATIVE_ERROR_NO_MEMORY);
         return NULL;
     }
     void *p = cactus_alloc(count * bytes);

@@ -44,11 +44,17 @@ enum { ND_WP_MEL, ND_WP_STEM, ND_WP_ENCODER, ND_WP_CROSS_KV, ND_WP_DECODER,
 #define ND_WP_PHASES 5
 extern uint64_t nd_wprof[ND_WP_COUNT];
 
+/* A reader returns only after a complete read. The caller unwinds the model
+ * operation on I/O errors, just as on allocation failure. */
+typedef void (*nd_whistle_read_fn)(void *context, size_t offset, void *data, size_t bytes);
+typedef struct nd_whistle_source_cache nd_whistle_source_cache;
+
 typedef struct {
     nd_cact       c;
     nd_tokenizer  tok;
     nd_tensor    *t;            /* every directory record, decoded once */
     const void  **p;            /* and its payload pointer */
+    nd_whistle_source_cache *source_cache; /* optional SD-backed tensors */
 
     /* geometry */
     uint32_t      d, nh, nkv, qk, vd, lanes, taps, vocab, max_seq;
@@ -95,7 +101,7 @@ typedef struct {
     uint32_t      lang_mask;
 
     /* decoder session (allocated by nd_whistle_decode) */
-    uint32_t      enc_T;
+    uint32_t      enc_T, session_seq;
     float        *cross_k;      /* [layer][nh][T][qk], k_norm applied */
     float        *cross_v;      /* [layer][nh][T][vd] */
     float        *k_cache;      /* [layer][max_seq][nkv*qk] */
@@ -109,6 +115,10 @@ typedef struct {
 /* Open over a whistle.cact blob used in place. Returns 0 on success, negative
  * on a blob that is not v4 or does not have Whistle's tensor layout. */
 int  nd_whistle_open(nd_whistle *w, const void *blob, size_t size);
+int  nd_whistle_open_source(nd_whistle *w, const void *prefix, size_t prefix_bytes,
+                            size_t size, nd_whistle_read_fn read, void *context);
+/* Release a decoder-only head after an interrupted source-backed operation. */
+void nd_whistle_release_source_head(nd_whistle *w);
 void nd_whistle_close(nd_whistle *w);
 
 /* Use only `depth` decoder layers (2..dec_layers), the nested ladder subset

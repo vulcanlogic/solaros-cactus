@@ -55,9 +55,95 @@ enum { S_W, S_DW1, S_PW1, S_DW2, S_PW2, S_OUT };
 
 /* ------------------------------------------------------------------ utils */
 
+struct nd_whistle_source_cache {
+    nd_whistle_read_fn read;
+    void *context;
+    uint8_t *data;
+    size_t bytes;
+    uint32_t tensor;
+    uint8_t *decoder_data;
+    size_t decoder_used;
+};
+
+#define SOURCE_DECODER_CACHE_BYTES (1024U * 1024U)
+
 static const void *dat(const nd_whistle *w, uint32_t i)
 {
-    return w->p[i];         /* bounds-checked once, at open */
+    if (w->p[i]) return w->p[i]; /* bounds-checked once, at open */
+    nd_whistle_source_cache *cache = w->source_cache;
+    const nd_tensor *t = &w->t[i];
+    size_t aligned = (t->nbytes + 15U) & ~(size_t)15U;
+    if (cache->decoder_data && aligned <= SOURCE_DECODER_CACHE_BYTES - cache->decoder_used) {
+        uint8_t *data = cache->decoder_data + cache->decoder_used;
+        cache->read(cache->context, t->offset, data, t->nbytes);
+        cache->decoder_used += aligned;
+        w->p[i] = data;
+        return data;
+    }
+    if (cache->tensor != i) {
+        cache->tensor = UINT32_MAX;
+        cache->read(cache->context, t->offset, cache->data, t->nbytes);
+        cache->tensor = i;
+    }
+    return cache->data;
+}
+
+/* Allocate the tied head only for decoding. The encoder has a much larger
+ * clip-dependent working set and never accesses the token embedding. */
+static int source_head_begin(nd_whistle *w)
+{
+    if (!w->source_cache) return 0;
+    const nd_tensor *t = &w->t[w->i_emb];
+    void *head = ND_ALLOC(t->nbytes);
+    if (!head) return -1;
+    w->p[w->i_emb] = head;
+    w->source_cache->read(w->source_cache->context, t->offset, head, t->nbytes);
+    /* Repeated decoder matrix reads are expensive on SD. Retain up to 1 MiB
+     * only during decoding, after the clip-sized encoder buffers are gone. */
+#ifdef SOLAROS_CACTUS_PORT
+    w->source_cache->decoder_data = cactus_try_alloc(SOURCE_DECODER_CACHE_BYTES);
+#else
+    w->source_cache->decoder_data = ND_ALLOC(SOURCE_DECODER_CACHE_BYTES);
+#endif
+    w->source_cache->decoder_used = 0;
+    return 0;
+}
+
+void nd_whistle_release_source_head(nd_whistle *w)
+{
+    if (w->source_cache && w->p[w->i_emb]) {
+        ND_FREE((void *)w->p[w->i_emb]);
+        w->p[w->i_emb] = NULL;
+    }
+    if (w->source_cache && w->source_cache->decoder_data) {
+        for (uint32_t i = 0; i < w->c.n; ++i)
+            if (w->t[i].dtype == ND_DT_CQ) w->p[i] = NULL;
+        ND_FREE(w->source_cache->decoder_data);
+        w->source_cache->decoder_data = NULL;
+        w->source_cache->decoder_used = 0;
+    }
+}
+
+/* Engram tables are several MiB each, but only a few rows are needed for
+ * a token. Read their packed indices and separated scales into one row. */
+static void dequant_row(nd_whistle *w, uint32_t i, uint32_t row, float *scratch, float *out)
+{
+    const nd_tensor *t = &w->t[i];
+    if (w->p[i]) {
+        nd_cq_dequant_row(&w->c, t, w->p[i], row, scratch, out);
+        return;
+    }
+    nd_whistle_source_cache *cache = w->source_cache;
+    size_t row_bytes = nd_cq_row_bytes(t);
+    size_t norm_bytes = nd_cq_groups(t) * sizeof(uint16_t);
+    cache->tensor = UINT32_MAX;
+    cache->read(cache->context, t->offset + (size_t)row * row_bytes,
+                cache->data, row_bytes);
+    cache->read(cache->context, t->offset + (size_t)t->shape[0] * row_bytes +
+                (size_t)row * norm_bytes, cache->data + row_bytes, norm_bytes);
+    nd_tensor one_row = *t;
+    one_row.shape[0] = 1;
+    nd_cq_dequant_row(&w->c, &one_row, cache->data, 0, scratch, out);
 }
 
 /* Element k of a small fp16 (or fp32) tensor. */
@@ -918,8 +1004,7 @@ static void engram_step(nd_whistle *w, uint32_t tok, uint32_t pos, dec_ctx *dc)
         uint32_t G = w->i_engram + s * 4, tt;
         for (tt = 0; tt < h->engram_tables; tt++) {
             if (ok[tt])
-                nd_cq_dequant_row(&w->c, &w->t[G + G_TABLES], dat(w, G + G_TABLES),
-                                  tt * h->engram_slots + slot[tt], row, e + tt * sub);
+                dequant_row(w, G + G_TABLES, tt * h->engram_slots + slot[tt], row, e + tt * sub);
             else
                 memset(e + tt * sub, 0, sub * sizeof(float));
         }
@@ -953,8 +1038,8 @@ static void dec_block(nd_whistle *w, uint32_t layer, float *x, uint32_t T, void 
     uint32_t pos = dc->pos, rep = nh / nkv, s, h, e, j, c;
     uint32_t nq = nh * qk, nk = nkv * qk, nv = nkv * vd, nraw = nq + nk + nv;
     float    xn[512], raw[384 + 96 + 128], q[384], o[512], gt[512], t2[512], tmp[64];
-    float   *kc = w->k_cache + ((size_t)layer * w->max_seq + pos) * nk;
-    float   *vc = w->v_cache + ((size_t)layer * w->max_seq + pos) * nv;
+    float   *kc = w->k_cache + ((size_t)layer * w->session_seq + pos) * nk;
+    float   *vc = w->v_cache + ((size_t)layer * w->session_seq + pos) * nv;
     float   *sc = w->tmp;
     float    scale = 1.0f / sqrtf((float)qk);
     (void)T;
@@ -1013,7 +1098,7 @@ static void dec_block(nd_whistle *w, uint32_t layer, float *x, uint32_t T, void 
     for (h = 0; h < nh; h++) {
         uint32_t kh = h / rep;
         for (s = 0; s <= pos; s++) {
-            const float *ks = w->k_cache + ((size_t)layer * w->max_seq + s) * nk + kh * qk;
+            const float *ks = w->k_cache + ((size_t)layer * w->session_seq + s) * nk + kh * qk;
             float        a  = 0.0f;
             for (e = 0; e < qk; e++)
                 a += q[h * qk + e] * ks[e];
@@ -1023,7 +1108,7 @@ static void dec_block(nd_whistle *w, uint32_t layer, float *x, uint32_t T, void 
         for (e = 0; e < vd; e++) {
             float acc = 0.0f;
             for (s = 0; s <= pos; s++)
-                acc += sc[s] * w->v_cache[((size_t)layer * w->max_seq + s) * nv + kh * vd + e];
+                acc += sc[s] * w->v_cache[((size_t)layer * w->session_seq + s) * nv + kh * vd + e];
             o[h * vd + e] = acc;
         }
     }
@@ -1077,7 +1162,7 @@ static void dec_block(nd_whistle *w, uint32_t layer, float *x, uint32_t T, void 
     mlp_residual(w, x, 1, L + D_PRE_HADA, L + D_MLP, 1.0f);
 }
 
-static int session_begin(nd_whistle *w, const float *enc, uint32_t T)
+static int session_begin(nd_whistle *w, const float *enc, uint32_t T, uint32_t seq)
 {
     uint32_t nh = w->nh, qk = w->qk, vd = w->vd, L = w->dec_layers, i, h, s;
     uint32_t nraw = nh * qk + w->nkv * (qk + vd);
@@ -1085,13 +1170,14 @@ static int session_begin(nd_whistle *w, const float *enc, uint32_t T)
     ND_T0(t0);
 
     w->enc_T    = T;
+    w->session_seq = seq;
     w->cross_k  = (float *)ND_ALLOC((size_t)L * nh * T * qk * sizeof(float));
     w->cross_v  = (float *)ND_ALLOC((size_t)L * nh * T * vd * sizeof(float));
-    w->k_cache  = (float *)ND_ALLOC((size_t)L * w->max_seq * w->nkv * qk * sizeof(float));
-    w->v_cache  = (float *)ND_ALLOC((size_t)L * w->max_seq * w->nkv * vd * sizeof(float));
+    w->k_cache  = (float *)ND_ALLOC((size_t)L * seq * w->nkv * qk * sizeof(float));
+    w->v_cache  = (float *)ND_ALLOC((size_t)L * seq * w->nkv * vd * sizeof(float));
     w->qkv_hist = (float *)ND_ALLOC((size_t)L * (w->taps - 1) * nraw * sizeof(float));
     w->eg_hist  = (float *)ND_ALLOC((size_t)w->n_sites * EG_HIST * w->d * sizeof(float));
-    w->tmp      = (float *)ND_ALLOC((size_t)(T > w->max_seq ? T : w->max_seq) * sizeof(float));
+    w->tmp      = (float *)ND_ALLOC((size_t)(T > seq ? T : seq) * sizeof(float));
     if (!w->cross_k || !w->cross_v || !w->k_cache || !w->v_cache ||
         !w->qkv_hist || !w->eg_hist || !w->tmp)
         return -1;
@@ -1132,7 +1218,6 @@ static void session_end(nd_whistle *w)
 /* Feed one token at `pos`; leaves the final hidden state in `hid`. */
 static void dec_step(nd_whistle *w, uint32_t tok, uint32_t pos, float *hid)
 {
-    const nd_tensor *E = &w->t[w->i_emb];
     float            x[512], row[512];
     float           *kv = (float *)ND_ALLOC(8 * 512 * sizeof(float));   /* engram k, v */
     float           *lanes = w->lane;
@@ -1144,7 +1229,7 @@ static void dec_step(nd_whistle *w, uint32_t tok, uint32_t pos, float *hid)
         dc.ek[i] = kv + i * 512;
         dc.ev[i] = kv + (4 + i) * 512;
     }
-    nd_cq_dequant_row(&w->c, E, dat(w, w->i_emb), tok, row, x);
+    dequant_row(w, w->i_emb, tok, row, x);
     for (c = 0; c < w->d; c++)
         x[c] *= sqrtf((float)w->d);
     engram_step(w, tok, pos, &dc);
@@ -1165,13 +1250,18 @@ int nd_whistle_logits(nd_whistle *w, const float *enc, uint32_t T,
 {
     float    hid[512];
     uint32_t p;
-    if (n > w->max_seq || session_begin(w, enc, T) != 0)
+    if (n > w->max_seq || session_begin(w, enc, T, n ? n : 1) != 0)
         return -1;
+    if (source_head_begin(w)) {
+        session_end(w);
+        return -1;
+    }
     for (p = 0; p < n; p++) {
         dec_step(w, toks[p], p, hid);
         logits_all(w, hid, out + (size_t)p * w->vocab);
     }
     session_end(w);
+    nd_whistle_release_source_head(w);
     return 0;
 }
 
@@ -1395,7 +1485,7 @@ static uint32_t decode_pass(nd_whistle *w, int lang, uint32_t *ids, uint32_t cap
     dec_step(w, BOS_ID, pos++, hid);
     w->lang = lang;
     tok = LANG_BASE + (uint32_t)lang;
-    while (pos < w->max_seq) {
+    while (pos < w->session_seq) {
 #ifdef SOLAROS_CACTUS_PORT
         cactus_checkpoint();
 #endif
@@ -1438,11 +1528,19 @@ int nd_whistle_decode(nd_whistle *w, const float *enc, uint32_t T, int lang,
      * tail repeats itself three times (keeping one copy), and never emit more
      * than ~6 tokens per second of audio (an encoder frame is 80 ms). */
     uint32_t budget = 8 + T / 2;
+    uint32_t seq = (budget < cap ? budget : cap) + 2; /* BOS, language, generated tokens */
+    if (seq > w->max_seq) seq = w->max_seq;
     float   *lg  = (float *)ND_ALLOC(w->vocab * sizeof(float));
     float   *raw = (float *)ND_ALLOC(w->vocab * sizeof(float));
     uint32_t n = 0, k;
 
-    if (lang >= ND_WH_LANGS || !lg || !raw || session_begin(w, enc, T) != 0) {
+    if (lang >= ND_WH_LANGS || !lg || !raw || session_begin(w, enc, T, seq) != 0) {
+        ND_FREE(lg);
+        ND_FREE(raw);
+        return -1;
+    }
+    if (source_head_begin(w)) {
+        session_end(w);
         ND_FREE(lg);
         ND_FREE(raw);
         return -1;
@@ -1501,6 +1599,7 @@ int nd_whistle_decode(nd_whistle *w, const float *enc, uint32_t T, int lang,
         ND_T1(t0, ND_WP_DECODER);
     }
     session_end(w);
+    nd_whistle_release_source_head(w);
     ND_FREE(lg);
     ND_FREE(raw);
     return (int)n;
@@ -1526,6 +1625,7 @@ int nd_whistle_detok(const nd_whistle *w, const uint32_t *ids, uint32_t n,
 
 size_t nd_whistle_cache_head(nd_whistle *w, void *(*alloc)(size_t))
 {
+    if (w->source_cache) return 0;
     size_t n = (size_t)w->t[w->i_emb].nbytes;
     void  *p = alloc(n);
     if (!p)
@@ -1576,30 +1676,61 @@ int nd_whistle_set_depth(nd_whistle *w, uint32_t depth)
     return 0;
 }
 
-int nd_whistle_open(nd_whistle *w, const void *blob, size_t size)
+static int source_cache_open(nd_whistle *w, nd_whistle_read_fn read, void *context)
+{
+    nd_whistle_source_cache *cache = ND_ALLOC(sizeof(*cache));
+    if (!cache) return -7;
+    *cache = (nd_whistle_source_cache){.read = read, .context = context, .tensor = UINT32_MAX};
+    w->source_cache = cache;
+    for (uint32_t i = 0; i < w->c.n; ++i) {
+        const nd_tensor *t = &w->t[i];
+        if (i == w->i_emb) continue;
+        if (t->dtype != ND_DT_CQ) {
+            /* Keep the small control tensors resident for both passes. */
+            void *data = ND_ALLOC(t->nbytes);
+            if (!data) return -7;
+            read(context, t->offset, data, t->nbytes);
+            w->p[i] = data;
+        } else {
+            size_t bytes = t->nbytes;
+            if (i >= w->i_engram && i < w->i_engram + w->n_sites * 4 &&
+                (i - w->i_engram) % 4 == G_TABLES)
+                bytes = nd_cq_row_bytes(t) + nd_cq_groups(t) * sizeof(uint16_t);
+            if (bytes > cache->bytes) cache->bytes = bytes;
+        }
+    }
+    cache->data = ND_ALLOC(cache->bytes);
+    return cache->data ? 0 : -7;
+}
+
+static int whistle_open(nd_whistle *w, const void *blob, size_t prefix_bytes, size_t size,
+                        nd_whistle_read_fn read, void *context)
 {
     const nd_cact_header4 *h;
     uint32_t i, x, nt;
     int      rc;
 
     memset(w, 0, sizeof(*w));
-    rc = nd_cact_open(&w->c, blob, size);
+    rc = nd_cact_open(&w->c, blob, prefix_bytes);
     if (rc != 0)
         return rc;
     if (w->c.version != 4)
         return -6;
     h  = &w->c.h4;
     nt = w->c.n;
+    w->c.size = size;
     w->t = (nd_tensor *)ND_ALLOC(nt * sizeof(nd_tensor));
     if (!w->t)
         return -7;
     w->p = (const void **)ND_ALLOC(nt * sizeof(void *));
     if (!w->p)
         return -7;
-    for (i = 0; i < nt; i++)
+    for (i = 0; i < nt; i++) {
         if (nd_cact_tensor(&w->c, i, &w->t[i]) != 0 ||
-            !(w->p[i] = nd_cact_data(&w->c, &w->t[i])))
+            w->t[i].offset > size || w->t[i].nbytes > size - w->t[i].offset)
             return -8;
+        w->p[i] = read ? NULL : nd_cact_data(&w->c, &w->t[i]);
+    }
 
     w->d = h->d_model;  w->nh = h->num_heads;  w->nkv = h->num_kv_heads;
     w->qk = h->qk_head_dim;  w->vd = h->v_head_dim;  w->lanes = h->mhc_lanes;
@@ -1626,6 +1757,8 @@ int nd_whistle_open(nd_whistle *w, const void *blob, size_t size)
     w->i_audio_cfg = x++;
     w->i_cross = x;                  x += w->dec_layers * X_N;
     w->i_pe_gate = x++;
+    if (w->i_audio_cfg >= nt) return -10;
+    if (read && source_cache_open(w, read, context)) return -7;
     if (w->t[w->i_audio_cfg].dtype != ND_DT_FP32 || w->t[w->i_audio_cfg].shape[0] != 13)
         return -10;
     w->enc_layers = (uint32_t)hv(w, w->i_audio_cfg, 3);
@@ -1691,9 +1824,27 @@ int nd_whistle_open(nd_whistle *w, const void *blob, size_t size)
     return nd_whistle_set_depth(w, w->dec_layers);
 }
 
+int nd_whistle_open(nd_whistle *w, const void *blob, size_t size)
+{
+    return whistle_open(w, blob, size, size, NULL, NULL);
+}
+
+int nd_whistle_open_source(nd_whistle *w, const void *prefix, size_t prefix_bytes,
+                           size_t size, nd_whistle_read_fn read, void *context)
+{
+    if (!read || prefix_bytes > size) return -1;
+    return whistle_open(w, prefix, prefix_bytes, size, read, context);
+}
+
 void nd_whistle_close(nd_whistle *w)
 {
     nd_tok_free(&w->tok);
+    if (w->source_cache) {
+        nd_whistle_release_source_head(w);
+        for (uint32_t i = 0; i < w->c.n; ++i) ND_FREE((void *)w->p[i]);
+        ND_FREE(w->source_cache->data);
+        ND_FREE(w->source_cache);
+    }
     ND_FREE(w->t);
     ND_FREE((void *)w->p);
     ND_FREE(w->lane);

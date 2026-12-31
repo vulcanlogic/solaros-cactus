@@ -521,7 +521,7 @@ static ND_HOT int32_t dot128_s8(const int8_t *a, const int8_t *b)
     int32_t result = 0;
     for (uint32_t i = 0; i < 128; ++i) result += (int32_t)a[i] * b[i];
     return result;
-#elif defined(ESP_PLATFORM) && defined(CONFIG_IDF_TARGET_ESP32S3)
+#elif defined(SOLAROS_CACTUS_PIE_V1) || (defined(ESP_PLATFORM) && defined(CONFIG_IDF_TARGET_ESP32S3))
     int32_t r;
     __asm__ volatile(
         "ee.zero.accx\n"

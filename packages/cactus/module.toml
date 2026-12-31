@@ -5,7 +5,7 @@ name = "Cactus inference"
 version = "1.0.0"
 description = "Resident Cactus model provider with offline Whistle transcription."
 target = "esp32p4"
-targets = ["esp32p4"]
+targets = ["esp32p4", "esp32s3"]
 native_abi = 1
 lifecycle_abi = 1
 minimum_host_api_size = 24
@@ -33,7 +33,6 @@ include_dirs = [".", "upstream/engine/include"]
 
 [build.defines]
 SOLAROS_CACTUS_PORT = 1
-SOLAROS_CACTUS_PIE_V2 = 1
 malloc = "cactus_alloc"
 calloc = "cactus_calloc"
 free = "cactus_free"

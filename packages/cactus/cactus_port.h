@@ -19,7 +19,10 @@ int cactus_operation(cactus_scope_t *scope, solar_os_inference_cancel_fn cancel,
     void *user, int (*function)(void *), void *argument);
 void cactus_scope_clear(cactus_scope_t *scope);
 void cactus_checkpoint(void);
+_Noreturn void cactus_abort_operation(int error);
+void cactus_log_source_stats(size_t reads, size_t bytes, uint64_t read_us, uint64_t total_us, int result);
 void *cactus_alloc(size_t bytes);
+void *cactus_try_alloc(size_t bytes);
 void *cactus_alloc_fast(size_t bytes);
 void *cactus_calloc(size_t count, size_t bytes);
 void cactus_free(void *p);
